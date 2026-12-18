@@ -38,9 +38,13 @@ struct ValueHolder {};
 static_assert(AllUnique(a, b, c), "Expected all unique types");
 static_assert(!AllUnique(c, b, c), "Expected not all unique types");
 
+#ifdef __has_builtin
+#if __has_builtin(__builtin_sort_pack) && __has_builtin(__builtin_dedup_pack)
 static_assert(
     std::is_same_v<decltype(MakeTypeSet(a, b)), decltype(MakeTypeSet(b, a))>,
-    "MakeTypeSet orders types in the TypeSet.");
+    "MakeTypeSet orders types canonically in the TypeSet.");
+#endif
+#endif
 static_assert(MakeTypeSet(a, b, c).Tuple() ==
                   htls::meta::MakeBasicTuple(a, b, c),
               "Expected all unique types to remain after MakeTypeSet");
@@ -58,6 +62,8 @@ static_assert((MakeTypeSet(a, b, c) - MakeTypeSet(a, c)).Tuple() ==
 static_assert((MakeTypeSet(a, c) - MakeTypeSet(a, c, b)).Tuple() ==
                   htls::meta::MakeBasicTuple(),
               "Expected subtracting a superset to leave nothing");
+static_assert((MakeTypeSet() - MakeTypeSet(a)) == MakeTypeSet(),
+              "Expected subtracting from an empty set to leave empty");
 static_assert(
     size(MakeTypeSet(type_c<ValueHolder<1>>, type_c<ValueHolder<1u>>)
              .Tuple()) == 2,
@@ -74,6 +80,8 @@ static_assert((MakeTypeSet(a, b, c) & MakeTypeSet(a, c, d)).Tuple() ==
 static_assert((MakeTypeSet(a, b, c) ^ MakeTypeSet(a, d)) ==
                   htls::meta::MakeTypeSet(b, c, d),
               "Expected operator^ to be XOR (symmetric difference)");
+static_assert((MakeTypeSet() ^ MakeTypeSet(a)) == MakeTypeSet(a),
+              "Expected operator^ with empty LHS to return RHS");
 
 static_assert(MakeTypeSet(a, b, c) >= MakeTypeSet(a, c),
               "Expected >= to be true for a superset");
@@ -96,4 +104,23 @@ static_assert(!(MakeTypeSet(a) >= MakeTypeSet(b)) &&
               "Expected >= to be false for disjoint sets");
 
 }  // namespace
+
+struct OdrA;
+struct OdrB;
+struct OdrC;
+enum class OdrEnum : int { kZero = 0 };
+template <OdrEnum>
+struct OdrEnumWrapper;
+
+// Defined in type_set_test_odr_helper.cc where OdrEnum is only forward-declared
+// without enumerator names; linking fails if TypeSet order diverges across TUs.
+void CheckOdrEnumTypeSet(
+    decltype(MakeTypeSet(type_c<OdrEnumWrapper<OdrEnum::kZero>>, type_c<OdrA>,
+                         type_c<OdrB>, type_c<OdrC>)));
+
+TEST(TypeSetTest, OrderIndependentOfEnumeratorVisibilityAcrossTUs) {
+  CheckOdrEnumTypeSet(MakeTypeSet(type_c<OdrEnumWrapper<OdrEnum::kZero>>,
+                                  type_c<OdrA>, type_c<OdrB>, type_c<OdrC>));
+}
+
 }  // namespace htls::meta

@@ -15,10 +15,8 @@
 #ifndef HOTELS_TEMPLATE_LIBRARY_HAVERSACK_INTERNAL_TYPE_SET_H_
 #define HOTELS_TEMPLATE_LIBRARY_HAVERSACK_INTERNAL_TYPE_SET_H_
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
-#include <cstdint>
 #include <type_traits>
 #include <utility>
 
@@ -43,7 +41,8 @@ struct TypeSetCtorSentinel {
 // the constructor/MakeTypeSet so a TypeSet "type" is not necessarily valid.
 //
 // This type should only be instantiated by MakeTypeSet because Ts are expected
-// to be ordered (by hash) and unique.
+// to be unique and canonically ordered (by ABI mangled name when
+// __builtin_sort_pack is available, or first-occurrence order otherwise).
 template <typename... Ts>
 struct TypeSet {
   constexpr TypeSet()
@@ -60,247 +59,103 @@ TypeSet(internal_type_set::TypeSetCtorSentinel,
 
 namespace internal_type_set {
 
-// Basic constexpr c-string hashing function.
+// Empty base-class helper for O(1)-depth membership checks on a deduplicated
+// pack of types. Type<T> is always a complete, non-final empty struct.
 template <typename... Ts>
-constexpr uint64_t FnvHash64() {
-  // __PRETTY_FUNCTION__ is a c-string that contains a string representation of
-  // Ts, so we use __PRETTY_FUNCTION__ as the basis of the hash.
-  const char* str = __PRETTY_FUNCTION__;
-  constexpr uint64_t kFnvPrime = 0x00000100000001B3;
-  constexpr uint64_t kFnvOffsetBias = 0xcbf29ce484222325;
-  uint64_t hash = kFnvOffsetBias;
-  while (*str != 0) {
-    hash = (hash ^ *(str++)) * kFnvPrime;
-  }
-  return hash;
-}
-template <typename... Ts>
-constexpr uint64_t kTypeHash = FnvHash64<Ts...>();
+struct TypeLookup : Type<Ts>... {};
 
-// An object holding some metadata about a type to enable comparisons of types.
-// The type order is derived from the hash of the type, therefore:
-//   1. All equivalent types will have an equivalent hash and therefore be
-//      sorted near each other.
-//   2. Inequivalent types with hash collisions will be sorted near each other.
-//
-// The hash is not enough to guarantee equivalence of types so this TypeInfo
-// alone cannot be used to establish type equivalence. TypeInfo can be used to
-// establish type inequivalence, though.
-struct TypeInfo {
-  uint64_t hash = {};
-  std::size_t index = {};
-
-  // Arbitrary strong-ordering that compares hashes first to allow constant time
-  // comparison most of the time.
-  constexpr auto operator<=>(const TypeInfo& info) const {
-    return hash <=> info.hash;
-  }
-
-  constexpr bool operator==(const TypeInfo& info) const {
-    return hash == info.hash;
-  }
-
-  // Make a TypeInfo from a type T.
-  template <typename T>
-  constexpr static TypeInfo Make() {
-    return TypeInfo{.hash = kTypeHash<T>};
-  }
-
-  // Make a sorted std::array of TypeInfos. The index of each TypeInfo is the
-  // index of the associated type in Ts.
-  template <typename... Ts>
-  constexpr static std::array<TypeInfo, sizeof...(Ts)> MakeSortedArray() {
-    std::array<TypeInfo, sizeof...(Ts)> infos = {TypeInfo::Make<Ts>()...};
-    for (std::size_t i = 0; i < sizeof...(Ts); ++i) {
-      infos[i].index = i;
-    }
-    std::sort(infos.begin(), infos.end());
-    return infos;
-  }
-
-  // Same as `MakeSortedArray` except for the case when two pre-sorted inputs
-  // are provided so a merge algorithm can be used to sort them together.
-  template <typename... Ts, typename... Us>
-  constexpr static std::array<TypeInfo, sizeof...(Ts) + sizeof...(Us)>
-  MakeMergedArray(TypeTuple<Ts...>, TypeTuple<Us...>) {
-    std::array<TypeInfo, sizeof...(Ts)> t_infos = {TypeInfo::Make<Ts>()...};
-    std::array<TypeInfo, sizeof...(Us)> u_infos = {TypeInfo::Make<Us>()...};
-    for (std::size_t i = 0; i < sizeof...(Ts); ++i) {
-      t_infos[i].index = i;
-    }
-    for (std::size_t i = 0; i < sizeof...(Us); ++i) {
-      u_infos[i].index = sizeof...(Ts) + i;
-    }
-    std::array<TypeInfo, sizeof...(Ts) + sizeof...(Us)> output;
-    std::merge(t_infos.begin(), t_infos.end(), u_infos.begin(), u_infos.end(),
-               output.begin());
-    return output;
-  }
-};
-
-// Create a reverse mapping of TypeInfos. reverse[n] is the index of the
-// TypeInfo in infos with info.index == n. This allows looking up TypeInfo in
-// the sorted infos array by the original index.
-template <std::size_t N>
-constexpr std::array<std::size_t, N> MakeReverse(
-    const std::array<TypeInfo, N>& infos) {
-  std::array<std::size_t, N> reverse = {};
-  for (std::size_t i = 0; i < N; ++i) {
-    reverse[infos[i].index] = i;
-  }
-  return reverse;
-}
-
-template <typename... Ts>
-constexpr std::array kSortedTypeInfos = TypeInfo::MakeSortedArray<Ts...>();
-template <typename T, typename U>
-constexpr std::array kMergedTypeInfos = TypeInfo::MakeMergedArray(T(), U());
-
-// If Us... is non-empty, Ts and Us are assumed to be sorted; otherwise Ts will
-// be sorted.
-template <typename... Ts, typename... Us>
-constexpr auto GetSortedTypeInfos(TypeTuple<Ts...>, TypeTuple<Us...>) {
-  if constexpr (sizeof...(Us) == 0) {
-    return kSortedTypeInfos<Ts...>;
-  } else {
-    return kMergedTypeInfos<TypeTuple<Ts...>, TypeTuple<Us...>>;
-  }
-}
-
-enum class UniqueMode { kSoFar, kThroughout, kNotThroughout };
-
-template <typename T, typename U>
-constexpr std::array kReverseIndexes =
-    MakeReverse(GetSortedTypeInfos(T(), U()));
-
-template <typename, typename = BasicTuple<>>
-struct SortedTypeInfoCollection;
-template <typename... Ts, typename... Us>
-struct SortedTypeInfoCollection<TypeTuple<Ts...>, TypeTuple<Us...>> {
-  static constexpr TypeTuple<Ts..., Us...> Types() { return {}; }
-  static constexpr auto GetInfos() {
-    return GetSortedTypeInfos(TypeTuple<Ts...>(), TypeTuple<Us...>());
-  }
-
-  template <UniqueMode mode, std::ptrdiff_t index>
-  static constexpr bool IndexIsUnique() {
-    if constexpr (mode == UniqueMode::kSoFar) {
-      return IndexIsUniqueSoFar<index>();
-    } else if constexpr (mode == UniqueMode::kThroughout) {
-      return IndexIsUniqueThroughout<index>();
-    } else if constexpr (mode == UniqueMode::kNotThroughout) {
-      return !IndexIsUniqueThroughout<index>();
-    } else {
-      static_assert(mode == UniqueMode::kSoFar, "Should be unreachable.");
-    }
-  }
-
-  // Returns true if Ts[index] is unique for all Ts with smaller indexes.
-  template <std::ptrdiff_t index>
-  static constexpr bool IndexIsUniqueSoFar() {
-    return IndexIsUniqueImpl<index, -1, -1>();
-  }
-
-  // Returns true if Ts[index] is unique for all Ts with any index.
-  template <std::ptrdiff_t index>
-  static constexpr bool IndexIsUniqueThroughout() {
-    return IndexIsUniqueImpl<index, -1, -1>() &&
-           IndexIsUniqueImpl<index, 1, 1>();
-  }
-
-  // Returns if Ts[index] is not equal to Ts[index + compare_offset] and
-  // potentially not checking other indexes in the direction of offset_delta if
-  // there is a TypeInfo match but not an exact type match.
-  template <std::ptrdiff_t index, std::ptrdiff_t compare_offset,
-            std::ptrdiff_t offset_delta>
-  static constexpr bool IndexIsUniqueImpl() {
-    constexpr htls::meta::BasicTuple<Type<Ts>..., Type<Us>...> tuple;
-    constexpr std::size_t rev =
-        kReverseIndexes<TypeTuple<Ts...>, TypeTuple<Us...>>[index];
-    constexpr std::size_t compare_index = rev + compare_offset;
-    if constexpr (compare_index < 0 || compare_index >= size(tuple)) {
-      // There is nothing left to check against so this index must be unique.
-      return true;
-    } else {
-      if constexpr (GetInfos()[rev] == GetInfos()[compare_index]) {
-        // This index has a matching info.
-        if constexpr (htls::meta::get<index>(tuple) ==
-                      htls::meta::get<GetInfos()[compare_index].index>(tuple)) {
-          // The type and the info match so this index is not unique.
-          return false;
-        } else {
-          // The info matches but not the type, but there may be other matching
-          // infos that could potentially match this index's type.
-          return IndexIsUniqueImpl<index, compare_offset + offset_delta,
-                                   offset_delta>();
-        }
-      } else {
-        // This index does not have a matching info so it cannot have a matching
-        // type.
-        return true;
-      }
-    }
-  }
-};
-
-// Implements different set operations; e.g. union, intersection.
-//
-// - SortedInfos is the `SortedTypeInfoCollection`
-// - mode is the comparison mode used when determining if a type is unique
-// - candidate_count is the count of types that are candidates to be returned;
-//   e.g. for the difference of Ts and Us, only Ts are candidates.
-// - ShortCircuit is a TypeSet if short-circuiting is enabled or nullptr
-//   otherwise. Some operators can short-circuit if the output size (`count`)
-//   matches the candidate_count
-// - indexes are the indexes of all the types.
-template <typename SortedInfos, UniqueMode mode, std::size_t candidate_count,
-          typename ShortCircuit, std::size_t... indexes>
-constexpr auto TypeSetOperatorImpl(std::index_sequence<indexes...>,
-                                   ShortCircuit sc) {
-  constexpr SortedInfos type_infos;
-  constexpr std::array<std::size_t, sizeof...(indexes)> mapped_indexes = [] {
-    std::array<std::size_t, sizeof...(indexes)> arr;
-    for (std::size_t index = 0; index < sizeof...(indexes); ++index) {
-      arr[index] = SortedInfos::GetInfos()[index].index;
-    }
-    return arr;
-  }();
-  constexpr std::array<bool, sizeof...(indexes)> is_unique = {
-      mapped_indexes[indexes] < candidate_count &&
-      type_infos.template IndexIsUnique<mode, mapped_indexes[indexes]>()...};
-  constexpr std::size_t count = [&is_unique] {
+// Filters `t` to keep only types whose membership in `Lookup` matches
+// `KeepIfInLookup`, preserving the input order (so sorted TypeSets stay
+// sorted).
+template <bool KeepIfInLookup, typename Lookup, typename... Ts>
+constexpr auto FilterTypeSet(TypeSet<Ts...> t) {
+  constexpr std::array<bool, sizeof...(Ts)> keep = {
+      (std::is_base_of_v<Type<Ts>, Lookup> == KeepIfInLookup)...};
+  constexpr std::size_t count = [&keep] {
     std::size_t sum = 0;
-    for (bool b : is_unique) {
+    for (bool b : keep) {
       sum += b ? 1 : 0;
     }
     return sum;
   }();
   if constexpr (count == 0) {
     return TypeSet();
-  } else if constexpr (count == candidate_count &&
-                       !std::is_same_v<ShortCircuit, nullptr_t>) {
-    return sc;
+  } else if constexpr (count == sizeof...(Ts)) {
+    return t;
   } else {
-    constexpr std::array<std::size_t, count> unique_indexes = [&] {
-      std::array<std::size_t, count> unique_indexes{};
+    constexpr std::array<std::size_t, count> kept_indexes = [&keep] {
+      std::array<std::size_t, count> indexes{};
       std::size_t c = 0;
-
-      for (std::size_t index = 0; index < sizeof...(indexes); ++index) {
-        if (is_unique[index]) {
-          unique_indexes[c] = index;
-          ++c;
+      for (std::size_t i = 0; i < sizeof...(Ts); ++i) {
+        if (keep[i]) {
+          indexes[c++] = i;
         }
       }
-      return unique_indexes;
+      return indexes;
     }();
-    return [&]<std::size_t... output_indexes>(
+    return [&kept_indexes]<std::size_t... output_indexes>(
                std::index_sequence<output_indexes...>) {
+      constexpr TypeTuple<Ts...> tuple;
       return TypeSet(
-          internal_type_set::TypeSetCtorSentinel(),
-          MakeBasicTuple(get<mapped_indexes[unique_indexes[output_indexes]]>(
-              type_infos.Types())...));
+          TypeSetCtorSentinel(),
+          MakeBasicTuple(get<kept_indexes[output_indexes]>(tuple)...));
     }(std::make_index_sequence<count>());
   }
+}
+
+#if !ABSL_HAVE_BUILTIN(__builtin_dedup_pack)
+template <typename... Ts, typename... Us>
+constexpr auto ConcatDisjoint(TypeSet<Ts...>, TypeSet<Us...>) {
+  return TypeSet(TypeSetCtorSentinel(),
+                 htls::meta::BasicTuple<Type<Ts>..., Type<Us>...>{});
+}
+
+template <typename... Ts, typename... Us>
+constexpr auto FilterOut(TypeSet<Ts...> t, TypeSet<Us...>) {
+  return FilterTypeSet<false, TypeLookup<Us...>>(t);
+}
+
+// Divide-and-conquer deduplication keeps template recursion depth logarithmic
+// on compilers without __builtin_dedup_pack.
+template <typename... Ts>
+constexpr auto DedupTypes(TypeTuple<Ts...> tuple) {
+  constexpr std::size_t n = sizeof...(Ts);
+  if constexpr (n == 0) {
+    return TypeSet();
+  } else if constexpr (n == 1) {
+    return TypeSet(TypeSetCtorSentinel(), tuple);
+  } else {
+    constexpr std::size_t mid = n / 2;
+    auto slice = [&tuple]<std::size_t Offset, std::size_t... Is>(
+                     std::index_sequence<Is...>) {
+      return MakeBasicTuple(get<Offset + Is>(tuple)...);
+    };
+    auto left = DedupTypes(
+        slice.template operator()<0>(std::make_index_sequence<mid>()));
+    auto right = DedupTypes(
+        slice.template operator()<mid>(std::make_index_sequence<n - mid>()));
+    return ConcatDisjoint(left, FilterOut(right, left));
+  }
+}
+#endif
+
+// Deduplicates and canonically orders `Ts...`, using TypeSet's deduction guide
+// so builtin packs are evaluated only once.
+template <typename... Ts>
+constexpr auto MakeCanonicalTypeSet() {
+#if ABSL_HAVE_BUILTIN(__builtin_sort_pack) && \
+    ABSL_HAVE_BUILTIN(__builtin_dedup_pack)
+  return TypeSet(
+      TypeSetCtorSentinel(),
+      htls::meta::BasicTuple<
+          Type<__builtin_sort_pack<__builtin_dedup_pack<Ts...>...>>...>{});
+#elif ABSL_HAVE_BUILTIN(__builtin_dedup_pack)
+  return TypeSet(
+      TypeSetCtorSentinel(),
+      htls::meta::BasicTuple<Type<__builtin_dedup_pack<Ts...>>...>{});
+#else
+  return DedupTypes(TypeTuple<Ts...>{});
+#endif
 }
 
 }  // namespace internal_type_set
@@ -308,7 +163,7 @@ constexpr auto TypeSetOperatorImpl(std::index_sequence<indexes...>,
 // True if t is in p.
 template <typename T, typename... Us>
 constexpr auto Contains(Type<T> t, TypeSet<Us...> tuple) {
-  return (... || (t == Type<Us>()));
+  return std::is_base_of_v<Type<T>, internal_type_set::TypeLookup<Us...>>;
 }
 
 // Append t to sum if t is not in sum.
@@ -322,22 +177,7 @@ constexpr auto AppendIfUnique(TypeSet<Ts...> sum, Type<T> t) {
 // Create a TypeSet instance by removing all duplicates from ts.
 template <typename... Ts>
 constexpr auto MakeTypeSet(Type<Ts>... ts) {
-#if ABSL_HAVE_BUILTIN(__builtin_dedup_pack)
-  // When available, __builtin_dedup_pack reduces the size of input to the
-  // sorting operation as an optimization.
-  using deduped_tuple =
-      internal_type_set::TypeTuple<__builtin_dedup_pack<Ts...>...>;
-  return internal_type_set::TypeSetOperatorImpl<
-      internal_type_set::SortedTypeInfoCollection<deduped_tuple>,
-      internal_type_set::UniqueMode::kSoFar, deduped_tuple::Indexes().size()>(
-      deduped_tuple::Indexes(), nullptr);
-#else
-  return internal_type_set::TypeSetOperatorImpl<
-      internal_type_set::SortedTypeInfoCollection<
-          internal_type_set::TypeTuple<Ts...>>,
-      internal_type_set::UniqueMode::kSoFar, sizeof...(Ts)>(
-      std::make_index_sequence<sizeof...(Ts)>(), nullptr);
-#endif
+  return internal_type_set::MakeCanonicalTypeSet<Ts...>();
 }
 
 // True if the type of each ts is unique.
@@ -354,12 +194,8 @@ constexpr auto operator-(TypeSet<Ts...> t, TypeSet<Us...> u) {
   } else if constexpr (sizeof...(Ts) == 0) {
     return TypeSet();
   } else {
-    return internal_type_set::TypeSetOperatorImpl<
-        internal_type_set::SortedTypeInfoCollection<
-            internal_type_set::TypeTuple<Ts...>,
-            internal_type_set::TypeTuple<Us...>>,
-        internal_type_set::UniqueMode::kThroughout, sizeof...(Ts)>(
-        std::make_index_sequence<sizeof...(Ts) + sizeof...(Us)>(), t);
+    return internal_type_set::FilterTypeSet<
+        false, internal_type_set::TypeLookup<Us...>>(t);
   }
 }
 
@@ -372,21 +208,9 @@ constexpr auto operator|(TypeSet<Ts...> t, TypeSet<Us...> u) {
     return t;
   } else {
 #if ABSL_HAVE_BUILTIN(__builtin_dedup_pack)
-    // When available, __builtin_dedup_pack reduces the size of input to the
-    // sorting operation as an optimization.
-    using deduped_tuple =
-        internal_type_set::TypeTuple<__builtin_dedup_pack<Ts..., Us...>...>;
-    return internal_type_set::TypeSetOperatorImpl<
-        internal_type_set::SortedTypeInfoCollection<deduped_tuple>,
-        internal_type_set::UniqueMode::kSoFar, deduped_tuple::Indexes().size()>(
-        deduped_tuple::Indexes(), nullptr);
+    return internal_type_set::MakeCanonicalTypeSet<Ts..., Us...>();
 #else
-    return internal_type_set::TypeSetOperatorImpl<
-        internal_type_set::SortedTypeInfoCollection<
-            internal_type_set::TypeTuple<Ts...>,
-            internal_type_set::TypeTuple<Us...>>,
-        internal_type_set::UniqueMode::kSoFar, sizeof...(Ts) + sizeof...(Us)>(
-        std::make_index_sequence<sizeof...(Ts) + sizeof...(Us)>(), nullptr);
+    return internal_type_set::ConcatDisjoint(t, u - t);
 #endif
   }
 }
@@ -397,12 +221,8 @@ constexpr auto operator&(TypeSet<Ts...> t, TypeSet<Us...> u) {
   if constexpr (sizeof...(Ts) == 0 || sizeof...(Us) == 0) {
     return TypeSet();
   } else {
-    return internal_type_set::TypeSetOperatorImpl<
-        internal_type_set::SortedTypeInfoCollection<
-            internal_type_set::TypeTuple<Ts...>,
-            internal_type_set::TypeTuple<Us...>>,
-        internal_type_set::UniqueMode::kNotThroughout, sizeof...(Ts)>(
-        std::make_index_sequence<sizeof...(Ts) + sizeof...(Us)>(), t);
+    return internal_type_set::FilterTypeSet<
+        true, internal_type_set::TypeLookup<Us...>>(t);
   }
 }
 
@@ -412,15 +232,9 @@ constexpr auto operator^(TypeSet<Ts...> t, TypeSet<Us...> u) {
   if constexpr (sizeof...(Us) == 0) {
     return t;
   } else if constexpr (sizeof...(Ts) == 0) {
-    return TypeSet();
+    return u;
   } else {
-    return internal_type_set::TypeSetOperatorImpl<
-        internal_type_set::SortedTypeInfoCollection<
-            internal_type_set::TypeTuple<Ts...>,
-            internal_type_set::TypeTuple<Us...>>,
-        internal_type_set::UniqueMode::kThroughout,
-        sizeof...(Ts) + sizeof...(Us)>(
-        std::make_index_sequence<sizeof...(Ts) + sizeof...(Us)>(), nullptr);
+    return (t - u) | (u - t);
   }
 }
 

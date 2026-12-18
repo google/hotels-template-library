@@ -46,6 +46,9 @@
 #include <cassert>
 #include <concepts>
 #include <cstddef>
+#if HAVERSACK_GET_TESTER_MODE > 0
+#include <cstdint>
+#endif
 #include <functional>
 #include <memory>
 #include <tuple>
@@ -1189,6 +1192,24 @@ template <typename... Ts>
 constexpr HaversackTraits kHaversackTraits =
     BuildHaversackTraits(htls::meta::type_c<Ts>...);
 
+#if HAVERSACK_GET_TESTER_MODE > 0
+// Basic constexpr c-string hashing function used only by
+// HAVERSACK_GET_TESTER_MODE diagnostic assertions (never for type identity or
+// layout across translation units, as __PRETTY_FUNCTION__ is not guaranteed to
+// be consistent across translation units).
+template <typename... Ts>
+constexpr uint64_t GetTesterFnvHash64() {
+  const char* str = __PRETTY_FUNCTION__;
+  constexpr uint64_t kFnvPrime = 0x00000100000001B3;
+  constexpr uint64_t kFnvOffsetBias = 0xcbf29ce484222325;
+  uint64_t hash = kFnvOffsetBias;
+  while (*str != 0) {
+    hash = (hash ^ *(str++)) * kFnvPrime;
+  }
+  return hash;
+}
+#endif
+
 // Access the private traits of the Haversack.
 //
 // This should be eagerly instantiated for each haversack instance to ensure
@@ -1203,8 +1224,7 @@ TraitsOf(htls::meta::Type<Haversack<Ts...>>) {
   Transform(
       [](auto t) {
         using T = typename decltype(t)::type;
-        assert_is<
-            htls::meta::internal_type_set::FnvHash64<Haversack<Ts...>, T>(), 0,
+        assert_is<GetTesterFnvHash64<Haversack<Ts...>, T>(), 0,
             Haversack<Ts...>, T>(std::equal_to<>{});
         return nullptr;
       },
@@ -1239,8 +1259,7 @@ struct GetSharedHelper {
     // USED, and if this assert never triggers for a hash then that dependency
     // is UNUSED.
     assert_is<HAVERSACK_GET_TESTER_MODE,
-              htls::meta::internal_type_set::FnvHash64<
-                  HaversackT, typename HolderT::type>(),
+              GetTesterFnvHash64<HaversackT, typename HolderT::type>(),
               HaversackT, typename HolderT::type>(std::not_equal_to<>{});
 #endif
     const auto& value = std::get<HolderT>(members).value();
