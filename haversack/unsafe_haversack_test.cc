@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <gmock/gmock.h>
+#include <memory>
+
 #include <gtest/gtest.h>
 #include "haversack/haversack.h"
 #include "haversack/haversack_test_util.h"
@@ -46,9 +47,7 @@ TEST(FakeHaversack, MakeFakeHaversackDeathMessage) {
                "A value for .hotels::haversack::.anonymous namespace.::B. was "
                "not injected with MakeFakeHaversack");
 #else
-  // This is technically undefined behavior and triggers a warning from ASAN, so
-  // we disable ASAN for this file.
-  EXPECT_THAT(&b.Get<B>(), testing::IsNull());
+  EXPECT_EQ(b.GetShared<B>(), nullptr);
 #endif
 }
 
@@ -58,7 +57,7 @@ TEST(FakeHaversack, MakeEmptyHaversackEmpty) {
   EXPECT_DEATH((void)cxt.Get<A>(),
                ".*was not injected with MakeFakeHaversack.*");
 #else
-  EXPECT_THAT(&cxt.Get<A>(), testing::IsNull());
+  EXPECT_EQ(cxt.GetShared<A>(), nullptr);
 #endif
 }
 
@@ -69,7 +68,7 @@ TEST(FakeHaversack, MakeEmptyHaversackWithArgs) {
 #ifndef NDEBUG
   EXPECT_DEATH((void)b.Get<B>(), ".*was not injected with MakeFakeHaversack.*");
 #else
-  EXPECT_THAT(&b.Get<B>(), testing::IsNull());
+  EXPECT_EQ(b.GetShared<B>(), nullptr);
 #endif
 }
 
